@@ -10,17 +10,31 @@ region, including GovCloud. Safe to re-run — if the table already exists,
 it just says so.
 
 The table name is fixed (no random suffix), so unlike the old AgentCore
-version there is nothing to paste into agents/aws_config.py — the default
-there already matches.
+version there is nothing to paste — the default in agents/aws_config.py
+already matches. It is still written to Parameter Store for completeness, so
+env_check.py reports a single consistent source for every value.
 
 Run: python create_memory.py
 """
 import os
+import sys
 
 import boto3
 
+sys.path.insert(0, "agents")
+from aws_config import env_to_param_name  # noqa: E402
+
 REGION = os.environ.get("AWS_REGION", "us-east-1")
 MEMORY_TABLE = os.environ.get("MEMORY_TABLE", "NnsChatbotMemory")
+
+
+def write_param() -> None:
+    """Record the table name in Parameter Store (idempotent)."""
+    param_name = env_to_param_name("MEMORY_TABLE")
+    boto3.client("ssm", region_name=REGION).put_parameter(
+        Name=param_name, Value=MEMORY_TABLE, Type="String", Overwrite=True
+    )
+    print(f"\nWrote to Parameter Store: {param_name} = {MEMORY_TABLE}")
 
 
 def main():
@@ -30,6 +44,7 @@ def main():
         client.describe_table(TableName=MEMORY_TABLE)
         print(f"Table already exists.\n\nMEMORY_TABLE = \"{MEMORY_TABLE}\"")
         print("\nMatches the default in agents/aws_config.py — nothing to paste.")
+        write_param()
         return
     except client.exceptions.ResourceNotFoundException:
         pass
@@ -59,6 +74,7 @@ def main():
 
     print(f"\nMEMORY_TABLE = \"{MEMORY_TABLE}\"")
     print("\nMatches the default in agents/aws_config.py — nothing to paste.")
+    write_param()
 
 
 if __name__ == "__main__":

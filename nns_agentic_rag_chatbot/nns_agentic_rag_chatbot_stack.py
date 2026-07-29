@@ -1,15 +1,25 @@
+import os
+
 from aws_cdk import (
     Stack,
     aws_s3 as s3,
     aws_lambda as lambda_,
     aws_iam as iam,
     aws_bedrock as cfn_bedrock,
+    aws_ssm as ssm,
     RemovalPolicy,
     CfnOutput,
     Duration,
 )
 from constructs import Construct
 from cdklabs.generative_ai_cdk_constructs import bedrock
+
+# Parameter Store path the app reads config from (agents/aws_config.py).
+# Read straight from the environment rather than importing aws_config, so
+# `cdk synth` never triggers that module's live Parameter Store fetch.
+PARAM_STORE_PREFIX = os.environ.get("PARAM_STORE_PREFIX", "/nns-chatbot/")
+if not PARAM_STORE_PREFIX.endswith("/"):
+    PARAM_STORE_PREFIX += "/"
 
 
 class NnsAgenticRagChatbotStack(Stack):
@@ -45,6 +55,28 @@ class NnsAgenticRagChatbotStack(Stack):
         CfnOutput(self, "DocsBucketName", value=docs_bucket.bucket_name)
         CfnOutput(self, "KnowledgeBaseId", value=knowledge_base.knowledge_base_id)
         CfnOutput(self, "DataSourceId", value=data_source.data_source_id)
+
+        # Same three IDs into SSM Parameter Store, where the app reads them
+        # (agents/aws_config.py) — so a rebuild needs no hand-pasting. Doing
+        # this in-stack (not a post-deploy script) means `cdk destroy` also
+        # removes them, so a torn-down environment can't leave a stale ID
+        # behind for the next deploy to trip over. The CfnOutputs above stay:
+        # setup_gateway.py and the runbook still read them.
+        ssm.StringParameter(
+            self, "DocsBucketParam",
+            parameter_name=f"{PARAM_STORE_PREFIX}docs-bucket",
+            string_value=docs_bucket.bucket_name,
+        )
+        ssm.StringParameter(
+            self, "KnowledgeBaseIdParam",
+            parameter_name=f"{PARAM_STORE_PREFIX}knowledge-base-id",
+            string_value=knowledge_base.knowledge_base_id,
+        )
+        ssm.StringParameter(
+            self, "DataSourceIdParam",
+            parameter_name=f"{PARAM_STORE_PREFIX}data-source-id",
+            string_value=data_source.data_source_id,
+        )
 
         # ---------- NEW: mock SMAX/calendar/Jabber backend for MCP tools ----------
         # This Lambda will be registered as an AgentCore Gateway Target in the
@@ -130,3 +162,12 @@ class NnsAgenticRagChatbotStack(Stack):
 
         CfnOutput(self, "GuardrailId", value=guardrail.attr_guardrail_id)
         CfnOutput(self, "GuardrailVersion", value=guardrail_version.attr_version)
+
+        # Guardrail ID into Parameter Store too (goes away on `cdk destroy`).
+        # GUARDRAIL_VERSION is deliberately not written — it stays DRAFT
+        # everywhere, so there's nothing per-deployment to store.
+        ssm.StringParameter(
+            self, "GuardrailIdParam",
+            parameter_name=f"{PARAM_STORE_PREFIX}guardrail-id",
+            string_value=guardrail.attr_guardrail_id,
+        )

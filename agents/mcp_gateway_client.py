@@ -5,27 +5,35 @@ send_jabber_message) that safety_agent.py and operations_agent.py wrap as
 tools; each one calls through the Gateway to our mock Lambda.
 
 The Cognito client secret is the one real credential here, so it lives
-outside source control: either export COGNITO_CLIENT_SECRET, or put it in
-the gitignored agents/gateway_secrets.py (value comes from
-setup_gateway.py's final printed output).
+outside source control. It resolves in this order: the COGNITO_CLIENT_SECRET
+env var, then the Parameter Store SecureString setup_gateway.py writes, then
+the gitignored agents/gateway_secrets.py (last-resort fallback). The
+env-var and Parameter Store legs are handled by aws_config.get_config.
 """
-import os
 import time
 import uuid
 import requests
 from strands.tools.mcp.mcp_client import MCPClient
 from mcp.client.streamable_http import streamablehttp_client
-from aws_config import REGION, GATEWAY_URL, COGNITO_DOMAIN, COGNITO_CLIENT_ID
+from aws_config import (
+    REGION,
+    GATEWAY_URL,
+    COGNITO_DOMAIN,
+    COGNITO_CLIENT_ID,
+    get_config,
+)
 
-COGNITO_CLIENT_SECRET = os.environ.get("COGNITO_CLIENT_SECRET")
+# env var -> SSM SecureString -> gateway_secrets.py, in that order.
+COGNITO_CLIENT_SECRET = get_config("COGNITO_CLIENT_SECRET")
 if not COGNITO_CLIENT_SECRET:
     try:
         from gateway_secrets import COGNITO_CLIENT_SECRET
     except ImportError:
         raise RuntimeError(
-            "No Cognito client secret found. Export COGNITO_CLIENT_SECRET or "
-            "create agents/gateway_secrets.py with the value printed by "
-            "setup_gateway.py."
+            "No Cognito client secret found. setup_gateway.py writes it to "
+            "Parameter Store as a SecureString; otherwise export "
+            "COGNITO_CLIENT_SECRET, or create agents/gateway_secrets.py with the "
+            "value from setup_gateway.py's printout."
         )
 SCOPE_STRING = "nns-agentcore-gateway-id/gateway:read nns-agentcore-gateway-id/gateway:write"
 

@@ -7,7 +7,11 @@ Tears down, in the order that actually works:
   2. Delete Gateway Targets, then the Gateway itself
   3. Delete the AgentCore short-term Memory resource
   4. Delete the Cognito User Pool Domain, App Clients, Resource Server, User Pool
-  5. `cdk destroy` for everything CDK manages (S3 bucket, Knowledge Base,
+  5. Delete the SSM parameters this teardown owns (gateway + memory). The
+     CDK-managed ones (KB id, data source id, docs bucket, guardrail id) go
+     with `cdk destroy`; UPLOAD_BUCKET is left alone — the bucket survives
+     teardown, so its parameter must too.
+  6. `cdk destroy` for everything CDK manages (S3 bucket, Knowledge Base,
      Lambda, IAM role, Guardrail)
 
 Everything is looked up by name, so this works from any computer with the
@@ -25,7 +29,7 @@ from pathlib import Path
 import boto3
 
 sys.path.insert(0, "agents")
-from aws_config import REGION, PARTITION  # noqa: E402
+from aws_config import REGION, PARTITION, env_to_param_name  # noqa: E402
 
 # Region comes from AWS_REGION / .env, never a literal. Hardcoding
 # "us-east-1" here would be the worst possible bug in this file: run
@@ -44,6 +48,20 @@ USER_POOL_NAME = "nns-agentcore-gateway-pool"
 wafv2 = boto3.client("wafv2", region_name=REGION)
 gateway_client = boto3.client("bedrock-agentcore-control", region_name=REGION)
 cognito = boto3.client("cognito-idp", region_name=REGION)
+ssm = boto3.client("ssm", region_name=REGION)
+
+# Parameter Store keys this teardown owns — everything written by
+# setup_gateway.py and create_memory.py (their backing resources are torn
+# down above). CDK-written params (KB id, data source id, docs bucket,
+# guardrail id) are removed by `cdk destroy`. UPLOAD_BUCKET is deliberately
+# absent: the bucket survives teardown by design, so its parameter must too.
+TEARDOWN_PARAM_KEYS = [
+    "GATEWAY_URL",
+    "COGNITO_DOMAIN",
+    "COGNITO_CLIENT_ID",
+    "COGNITO_CLIENT_SECRET",
+    "MEMORY_TABLE",
+]
 
 
 def step(title):
@@ -169,7 +187,19 @@ def teardown_cognito():
     print("Cognito fully torn down.")
 
 
-# ---------- 5. CDK stack ----------
+# ---------- 5. Parameter Store ----------
+def teardown_params():
+    step("Parameter Store (gateway + memory params)")
+    for env_key in TEARDOWN_PARAM_KEYS:
+        name = env_to_param_name(env_key)
+        try:
+            ssm.delete_parameter(Name=name)
+            print(f"Deleted parameter: {name}")
+        except ssm.exceptions.ParameterNotFound:
+            print(f"Already gone — skipping: {name}")
+
+
+# ---------- 6. CDK stack ----------
 def _cdk_python() -> str:
     """
     The interpreter `cdk` must run `app.py` with.
@@ -216,6 +246,7 @@ def main():
     teardown_gateway(gateway_id)
     teardown_memory()
     teardown_cognito()
+    teardown_params()
     cdk_ok = teardown_cdk()
     if cdk_ok:
         print(

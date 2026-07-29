@@ -1,23 +1,33 @@
 """
 Every per-deployment AWS identifier the agents need, in one place.
 
-All of these come from the environment — put them in a `.env` file at the
-repo root (start from `.env.example`) and they load automatically. Nothing
-is hardcoded, so a clone of this repo picks up *your* deployment's IDs
-rather than someone else's, and the same code runs unchanged against
-commercial AWS or GovCloud.
+Config resolves from three sources, in this order of precedence:
 
-After `cdk deploy` + setup_gateway.py + create_memory.py, paste the new
-values into `.env` (each script prints its lines in paste-ready form).
-Real shell env vars win over `.env`, so a one-off switch needs no edit.
-None of these are secrets — the one real credential (the Cognito client
-secret) lives in the gitignored gateway_secrets.py.
+    1. an explicitly set environment variable (real shell env or `.env`)
+    2. AWS Systems Manager Parameter Store (path prefix `/nns-chatbot/`)
+    3. the coded default
 
-Values are read leniently here (missing ones are None/""). Nothing blows
-up at import time; env_check.py is what fails fast with a readable error.
+So a clone of this repo picks up *your* deployment's IDs rather than
+someone else's, and the same code runs unchanged against commercial AWS or
+GovCloud (Parameter Store exists in both partitions). An env var always
+wins, so local/offline dev and one-off overrides keep working with zero
+setup, and an existing `.env` clone keeps working exactly as before —
+Parameter Store is an *additional* source, not a replacement.
+
+The setup scripts and the CDK stack write the IDs into Parameter Store as
+they create the resources, so after a teardown/rebuild there is normally
+nothing to paste anywhere: `python agents/env_check.py` confirms it.
+
+Reads are lenient here (missing ones are None/""). Nothing blows up at
+import time; if Parameter Store is unreachable or access is denied, we log
+one warning and fall back to env/.env. env_check.py is what fails fast,
+with a readable error, when a required value is missing from *all* sources.
 """
+import logging
 import os
 from pathlib import Path
+
+logger = logging.getLogger(__name__)
 
 # --- .env loading -------------------------------------------------------
 # Deliberately hand-rolled rather than pulling in python-dotenv: it is ~15
@@ -50,6 +60,10 @@ _load_dotenv()
 # --- Region and partition ------------------------------------------------
 # No default region: guessing one is how a "why is my KB empty?" hour
 # starts. env_check.py turns a missing value into a readable error.
+#
+# REGION and AWS_PROFILE deliberately do NOT go through Parameter Store —
+# they are what lets us *reach* Parameter Store in the first place, so they
+# have to come from the local environment.
 REGION = os.environ.get("AWS_REGION", "")
 
 # GovCloud lives in the `aws-us-gov` IAM partition, so every ARN this code
@@ -57,39 +71,236 @@ REGION = os.environ.get("AWS_REGION", "")
 IS_GOVCLOUD = REGION.startswith("us-gov")
 PARTITION = "aws-us-gov" if IS_GOVCLOUD else "aws"
 
-# From the `cdk deploy` outputs.
-KNOWLEDGE_BASE_ID = os.environ.get("KNOWLEDGE_BASE_ID", "")
-DATA_SOURCE_ID = os.environ.get("DATA_SOURCE_ID", "")
-DOCS_BUCKET = os.environ.get("DOCS_BUCKET", "")
-GUARDRAIL_ID = os.environ.get("GUARDRAIL_ID", "")
+
+# --- Parameter Store -----------------------------------------------------
+# Setup scripts / the CDK stack write each resource ID under this prefix;
+# we read them all in one paginated call at first access and cache the
+# result. Standard-tier parameters are free but throughput-limited, so we
+# never call SSM per request.
+#
+# Override the prefix with PARAM_STORE_PREFIX; disable the whole mechanism
+# (falling back to pure env/.env, i.e. exactly the old behavior) with
+# USE_PARAM_STORE=off.
+PARAM_STORE_PREFIX = os.environ.get("PARAM_STORE_PREFIX", "/nns-chatbot/")
+if not PARAM_STORE_PREFIX.endswith("/"):
+    PARAM_STORE_PREFIX += "/"
+
+# Set by _load_from_param_store(); read by env_check.py to tell "SSM
+# unreachable / access denied" apart from "parameter simply not there".
+#   None -> not fetched yet   "disabled" -> USE_PARAM_STORE=off
+#   "no-region" -> AWS_REGION unset, nothing to query
+#   "ok" -> fetched (params may still be empty)
+#   "access-denied" -> lacked ssm:GetParametersByPath and/or kms:Decrypt
+#   "unreachable" -> no credentials / endpoint error / other client error
+_param_store_status: str | None = None
+
+# env-key -> value, fetched once and cached at module level. None until the
+# first access; {} is a legitimate fetched-but-empty result.
+_param_cache: dict[str, str] | None = None
+
+# env-key -> "env" | "ssm" | "default", filled by get_config so env_check
+# can report where each value actually resolved from.
+_provenance: dict[str, str] = {}
+
+
+def _param_store_enabled() -> bool:
+    return os.environ.get("USE_PARAM_STORE", "on").strip().lower() not in (
+        "off",
+        "0",
+        "false",
+        "no",
+    )
+
+
+def _param_key_to_env(name: str) -> str:
+    """`/nns-chatbot/knowledge-base-id` -> `KNOWLEDGE_BASE_ID`.
+
+    Mechanical (strip prefix, `-` -> `_`, uppercase) so param names and env
+    keys never drift out of a hand-maintained mapping.
+    """
+    return name[len(PARAM_STORE_PREFIX):].replace("-", "_").upper()
+
+
+def env_to_param_name(env_key: str) -> str:
+    """`KNOWLEDGE_BASE_ID` -> `/nns-chatbot/knowledge-base-id`.
+
+    The inverse of _param_key_to_env, used by the scripts that WRITE
+    parameters so they don't hardcode the string form either.
+    """
+    return PARAM_STORE_PREFIX + env_key.lower().replace("_", "-")
+
+
+def _ssm_client():
+    """Isolated so tests can monkeypatch it with a stubbed client."""
+    import boto3
+
+    return boto3.client("ssm", region_name=REGION or None)
+
+
+def _load_from_param_store() -> dict[str, str]:
+    """One paginated GetParametersByPath, keyed by env-key. Returns {} (and
+    sets _param_store_status) on any failure, after a single warning — a
+    missing/denied Parameter Store must never take the app down, only
+    env_check does that."""
+    global _param_store_status
+
+    if not _param_store_enabled():
+        _param_store_status = "disabled"
+        return {}
+    if not REGION:
+        # Without a region there is nothing to query and boto3 would raise
+        # NoRegionError. env_check reports the missing region separately.
+        _param_store_status = "no-region"
+        return {}
+
+    # Imported lazily and locally so importing aws_config never hard-depends
+    # on botocore being importable (keeps the offline story simple).
+    from botocore.exceptions import (
+        BotoCoreError,
+        ClientError,
+        EndpointConnectionError,
+        NoCredentialsError,
+    )
+
+    try:
+        client = _ssm_client()
+        params: dict[str, str] = {}
+        paginator = client.get_paginator("get_parameters_by_path")
+        for page in paginator.paginate(
+            Path=PARAM_STORE_PREFIX, Recursive=True, WithDecryption=True
+        ):
+            for p in page.get("Parameters", []):
+                params[_param_key_to_env(p["Name"])] = p["Value"]
+        _param_store_status = "ok"
+        return params
+    except NoCredentialsError:
+        _param_store_status = "unreachable"
+        logger.warning(
+            "Parameter Store: no AWS credentials — falling back to env/.env "
+            "for config (%s*).",
+            PARAM_STORE_PREFIX,
+        )
+        return {}
+    except ClientError as error:
+        code = error.response.get("Error", {}).get("Code", "")
+        if code in ("AccessDeniedException", "AccessDenied"):
+            _param_store_status = "access-denied"
+            logger.warning(
+                "Parameter Store: access denied (need ssm:GetParametersByPath, "
+                "and kms:Decrypt for the client secret) — falling back to "
+                "env/.env for config (%s*).",
+                PARAM_STORE_PREFIX,
+            )
+        else:
+            _param_store_status = "unreachable"
+            logger.warning(
+                "Parameter Store: %s — falling back to env/.env for config (%s*).",
+                code or error,
+                PARAM_STORE_PREFIX,
+            )
+        return {}
+    except (EndpointConnectionError, BotoCoreError) as error:
+        _param_store_status = "unreachable"
+        logger.warning(
+            "Parameter Store: %s — falling back to env/.env for config (%s*).",
+            str(error).split(chr(10))[0],
+            PARAM_STORE_PREFIX,
+        )
+        return {}
+
+
+def _params() -> dict[str, str]:
+    """The fetched-once, cached parameter dict."""
+    global _param_cache
+    if _param_cache is None:
+        _param_cache = _load_from_param_store()
+    return _param_cache
+
+
+def get_config(key: str, default: str | None = None):
+    """Resolve one config value with precedence env > Parameter Store >
+    default, recording where it came from for env_check.
+
+    `key` is the env-style name (e.g. "KNOWLEDGE_BASE_ID"). An empty string
+    is treated as "not set", matching how the rest of the codebase reads
+    config, so a blank env var falls through to Parameter Store rather than
+    masking it.
+    """
+    value = os.environ.get(key)
+    if value:
+        _provenance[key] = "env"
+        return value
+
+    params = _params()
+    ssm_value = params.get(key)
+    if ssm_value:
+        _provenance[key] = "ssm"
+        return ssm_value
+
+    _provenance[key] = "default"
+    return default
+
+
+def config_provenance(key: str) -> str:
+    """Where get_config(key) resolved from: 'env', 'ssm', or 'default'.
+    'default' when the key hasn't been resolved yet."""
+    return _provenance.get(key, "default")
+
+
+def param_store_status() -> str:
+    """Fetch (if needed) and report Parameter Store reachability so
+    env_check can distinguish unreachable/denied from simply-not-present."""
+    _params()
+    return _param_store_status or "ok"
+
+
+def _reset_cache() -> None:
+    """Drop the cached parameter fetch and provenance. For tests only."""
+    global _param_cache, _param_store_status
+    _param_cache = None
+    _param_store_status = None
+    _provenance.clear()
+
+
+# --- Resource identifiers ------------------------------------------------
+# Each resolves env > Parameter Store > default via get_config. Consumers
+# keep importing these names unchanged, so nothing downstream had to move.
+
+# From the `cdk deploy` outputs (the CDK stack writes them to SSM).
+KNOWLEDGE_BASE_ID = get_config("KNOWLEDGE_BASE_ID", "")
+DATA_SOURCE_ID = get_config("DATA_SOURCE_ID", "")
+DOCS_BUCKET = get_config("DOCS_BUCKET", "")
+GUARDRAIL_ID = get_config("GUARDRAIL_ID", "")
 # DRAFT always reflects the latest deployed stack config, so guardrail
 # edits take effect on the next `cdk deploy` with no version bookkeeping.
-GUARDRAIL_VERSION = os.environ.get("GUARDRAIL_VERSION", "DRAFT")
+# Not written to SSM — DRAFT is the same everywhere.
+GUARDRAIL_VERSION = get_config("GUARDRAIL_VERSION", "DRAFT")
 
-# From setup_gateway.py's printed output.
-GATEWAY_URL = os.environ.get("GATEWAY_URL", "")
-COGNITO_DOMAIN = os.environ.get("COGNITO_DOMAIN", "")
-COGNITO_CLIENT_ID = os.environ.get("COGNITO_CLIENT_ID", "")
+# From setup_gateway.py (it writes them to SSM).
+GATEWAY_URL = get_config("GATEWAY_URL", "")
+COGNITO_DOMAIN = get_config("COGNITO_DOMAIN", "")
+COGNITO_CLIENT_ID = get_config("COGNITO_CLIENT_ID", "")
 
 # The DynamoDB table create_memory.py makes (AgentCore Memory isn't
 # available in GovCloud, so memory lives in DynamoDB). Fixed name, no
-# random suffix — nothing to paste after a rebuild.
-MEMORY_TABLE = os.environ.get("MEMORY_TABLE", "NnsChatbotMemory")
+# random suffix — the default already matches.
+MEMORY_TABLE = get_config("MEMORY_TABLE", "NnsChatbotMemory")
 
 # --- Multimodal upload pipeline -----------------------------------------
 # Staging bucket for user uploads and Bedrock Data Automation output. Kept
 # separate from DOCS_BUCKET so a failed extraction never leaves a partial
-# artifact sitting in the Knowledge Base's data source.
-UPLOAD_BUCKET = os.environ.get("UPLOAD_BUCKET", "")
+# artifact sitting in the Knowledge Base's data source. Written to SSM by
+# setup_upload_bucket.py (outside CDK, because the bucket survives teardown).
+UPLOAD_BUCKET = get_config("UPLOAD_BUCKET", "")
 
 # BDA's built-in project handles all four modalities with no setup. Set
 # BDA_PROJECT_ARN to point at your own project if you add blueprints.
-BDA_PROJECT_ARN = os.environ.get("BDA_PROJECT_ARN", "")
+BDA_PROJECT_ARN = get_config("BDA_PROJECT_ARN", "")
 
 # BDA requires an inference profile ARN. The prefix is partition-specific
 # in exactly the way the Bedrock model IDs are ("us." commercial vs
 # "us-gov." in GovCloud), so it is derived rather than hardcoded.
-BDA_PROFILE_ARN = os.environ.get("BDA_PROFILE_ARN", "")
+BDA_PROFILE_ARN = get_config("BDA_PROFILE_ARN", "")
 
 
 def bda_project_arn(account_id: str) -> str:

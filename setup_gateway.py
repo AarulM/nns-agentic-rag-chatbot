@@ -9,8 +9,9 @@ Lambda target is replaced outright), so re-running is always safe. The
 Lambda/role ARNs are read straight from the CloudFormation stack outputs,
 so nothing needs to be pasted in beforehand.
 
-At the end it prints the values to paste into .env and the client secret
-for agents/gateway_secrets.py.
+At the end it writes the values to SSM Parameter Store (the app reads them
+from there automatically) and also prints them, as a fallback for anyone
+not using Parameter Store. The client secret goes to a SecureString.
 
 Run: python setup_gateway.py
 """
@@ -21,7 +22,7 @@ import boto3
 import requests
 
 sys.path.insert(0, "agents")
-from aws_config import REGION, IS_GOVCLOUD  # noqa: E402
+from aws_config import REGION, IS_GOVCLOUD, env_to_param_name  # noqa: E402
 
 # GovCloud serves Cognito's hosted UI from <domain>.auth-fips.<region>...
 # rather than plain .auth. — agents/mcp_gateway_client.py already picks the
@@ -82,6 +83,7 @@ TOOL_SCHEMA = [
 cognito = boto3.client("cognito-idp", region_name=REGION)
 gateway_client = boto3.client("bedrock-agentcore-control", region_name=REGION)
 cloudformation = boto3.client("cloudformation", region_name=REGION)
+ssm = boto3.client("ssm", region_name=REGION)
 
 
 def get_stack_outputs() -> dict:
@@ -243,6 +245,30 @@ def replace_gateway_target(gateway_id, lambda_arn):
     print(f"Target '{TARGET_NAME}' now points at {lambda_arn}")
 
 
+def write_params(gateway_url, domain_prefix, client_id, client_secret):
+    """Write the gateway config into SSM Parameter Store so the app reads it
+    with no hand-pasting. Overwrite=True keeps re-runs idempotent. The client
+    secret is a SecureString (KMS-encrypted with the default alias/aws/ssm
+    key); the rest are plain Strings — they are resource IDs, not secrets."""
+    string_values = {
+        "GATEWAY_URL": gateway_url,
+        "COGNITO_DOMAIN": domain_prefix,
+        "COGNITO_CLIENT_ID": client_id,
+    }
+    for env_key, value in string_values.items():
+        ssm.put_parameter(
+            Name=env_to_param_name(env_key), Value=value, Type="String", Overwrite=True
+        )
+    ssm.put_parameter(
+        Name=env_to_param_name("COGNITO_CLIENT_SECRET"),
+        Value=client_secret,
+        Type="SecureString",
+        Overwrite=True,
+    )
+    written = ", ".join(env_to_param_name(k) for k in string_values)
+    print(f"Wrote to Parameter Store: {written}, and cognito-client-secret (SecureString).")
+
+
 def main():
     print(f"Reading '{STACK_NAME}' CloudFormation outputs...")
     outputs = get_stack_outputs()
@@ -269,11 +295,17 @@ def main():
     token = get_access_token(domain_prefix, client_id, client_secret)
     print(f"Got a token (first 20 chars): {token[:20]}...")
 
-    print("\n--- Paste into .env ---")
+    print("\nWriting gateway config to Parameter Store...")
+    write_params(gateway_url, domain_prefix, client_id, client_secret)
+    print("Done — `python agents/env_check.py` will now show these as source 'ssm'.")
+
+    # Manual fallback: only needed if you run with USE_PARAM_STORE=off or the
+    # app can't reach Parameter Store. Otherwise the block above is enough.
+    print("\n--- Manual fallback: paste into .env (not needed if using Parameter Store) ---")
     print(f"GATEWAY_URL={gateway_url}")
     print(f"COGNITO_DOMAIN={domain_prefix}")
     print(f"COGNITO_CLIENT_ID={client_id}")
-    print("\n--- Paste into agents/gateway_secrets.py (gitignored) ---")
+    print("--- Manual fallback: paste into agents/gateway_secrets.py (gitignored) ---")
     print(f'COGNITO_CLIENT_SECRET = "{client_secret}"')
 
 

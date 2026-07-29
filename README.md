@@ -82,6 +82,12 @@ Written for someone seeing this project for the first time.
   immediately after use** (not left for a lifecycle sweep); the S3 lifecycle backstop is
   **1 day**; and an **AWS Budget alert** ($10/mo, emails at 50/90/100%) is created by
   `setup_billing_alarm.py`.
+- **Config & secrets in Parameter Store.** The setup scripts and `cdk deploy` write every
+  resource ID into SSM Parameter Store under `/nns-chatbot/`, and the app reads them at
+  startup — so a teardown/rebuild needs no hand-pasting of IDs. An explicitly set environment
+  variable (or `.env`) still overrides, so local and offline dev are unchanged. The one real
+  credential, the Cognito client secret, is a KMS-encrypted **SecureString**, replacing the
+  gitignored `agents/gateway_secrets.py`.
 - **Voice agent — evaluated, deliberately deferred (not implemented).** A voice path (Amazon
   Nova Sonic via Strands bidirectional streaming) was considered and left out for now: Nova
   Sonic isn't available in GovCloud yet, and native audio would bypass the text-based ITAR
@@ -525,36 +531,31 @@ python setup_waf.py
 > **Known gotcha:** the WAF association sometimes fails with `WAFUnavailableEntityException`
 > even when both resources are healthy. Treated as **optional/skippable** — if it fails, move on.
 
-### Step 8 — Paste the values into `.env`
+### Step 8 — Confirm the config
 
-Configuration lives in a gitignored **`.env`** at the repo root, not in source. That way a
-clone picks up *your* deployment's IDs instead of someone else's, and the same code runs
-against commercial AWS or GovCloud with no edits.
-
-1. If you haven't already: `cp .env.example .env`
-2. Fill in the values the previous steps printed:
-   - `KNOWLEDGE_BASE_ID`, `DATA_SOURCE_ID`, `DOCS_BUCKET`, `GUARDRAIL_ID` — Step 1
-   - `UPLOAD_BUCKET` — the staging bucket for file uploads (see
-     [§9a](#9a-uploading-images-pdfs-audio-and-video))
-   - `GATEWAY_URL`, `COGNITO_DOMAIN`, `COGNITO_CLIENT_ID` — Step 3
-   - `MEMORY_TABLE` — leave as-is; Step 4 uses a fixed table name
-3. Create **`agents/gateway_secrets.py`** (it's gitignored, so it won't exist on a fresh
-   clone) containing one line, with the secret Step 3 printed:
-
-   ```python
-   COGNITO_CLIENT_SECRET = "<paste the secret here>"
-   ```
-
-Now verify. This checks every variable, your credentials, the region/partition match, model
-access, and that Bedrock Data Automation is reachable — and prints exactly what to fix:
+The previous steps already wrote every resource ID (and the Cognito client secret) into
+**SSM Parameter Store** under `/nns-chatbot/`, and the app reads from there automatically —
+so on a normal deploy there is nothing to paste. Just confirm it:
 
 ```bash
 python agents/env_check.py
 ```
 
-It exits non-zero if anything is missing, so you find out here rather than three screens
-into a stack trace. The app runs the same checks at startup and refuses to load if any of
-them fail.
+It checks every value (reporting whether each came from `env` or `ssm`), your credentials,
+the region/partition match, model access, and that BDA is reachable — and exits non-zero
+with an exact fix for anything missing. The app runs the same checks at startup and refuses
+to load if any fail. **Set `AWS_REGION` (and `AWS_PROFILE`) in your shell or `.env` first** —
+those are what let the app reach Parameter Store, so they can't come from it.
+
+<details>
+<summary><strong>Manual fallback</strong> — only if you run <code>USE_PARAM_STORE=off</code> or the app can't reach Parameter Store</summary>
+
+Config also resolves from a gitignored **`.env`** (env var > Parameter Store > default), so
+you can paste values in by hand. `cp .env.example .env`, then fill in from each step's
+printout: `KNOWLEDGE_BASE_ID`/`DATA_SOURCE_ID`/`DOCS_BUCKET`/`GUARDRAIL_ID` (Step 1),
+`UPLOAD_BUCKET` (Step 5), `GATEWAY_URL`/`COGNITO_DOMAIN`/`COGNITO_CLIENT_ID` (Step 3), and
+create **`agents/gateway_secrets.py`** with `COGNITO_CLIENT_SECRET = "<secret>"` (Step 3).
+</details>
 
 You are now fully deployed.
 
@@ -596,6 +597,8 @@ export AWS_REGION=us-gov-west-1     # before every script and before running the
   so run in `us-gov-west-1` if you want the upload sidebar. BDA's inference-profile ARN is
   partition-specific (`us-gov.data-automation-v1` rather than `us.`); `agents/aws_config.py`
   derives it from `AWS_REGION`, so there is nothing to change.
+- **Config (Parameter Store):** SSM Parameter Store exists in both partitions, so the
+  config layer carries over unchanged — nothing to do beyond setting `AWS_REGION`.
 - **Knowledge Base limits in GovCloud** — two that affect this project
   ([docs](https://docs.aws.amazon.com/bedrock/latest/userguide/kb-managed-regions.html)):
   only the **S3** data source connector exists (fine — that's what the stack uses), and
@@ -783,6 +786,9 @@ Beyond what `cdk deploy` grants itself, the identity running the chatbot needs:
 | `s3:PutObject`, `s3:GetObject` on `UPLOAD_BUCKET` and `DOCS_BUCKET` | staging and indexing |
 | `dynamodb:GetItem`, `PutItem`, `Query` on `MEMORY_TABLE` | conversation memory |
 | `sts:GetCallerIdentity` | startup checks and BDA ARN construction |
+| `ssm:GetParametersByPath`, `ssm:GetParameter` on `/nns-chatbot/*` | the app reading config from Parameter Store |
+| `ssm:PutParameter`, `ssm:DeleteParameter` on `/nns-chatbot/*` | the setup scripts and `teardown_everything.py` (not the app) |
+| `kms:Decrypt` on `alias/aws/ssm` | reading the Cognito client secret (a SecureString) |
 
 `python agents/env_check.py` tells you which of these are missing rather than making you
 read a traceback. If you are handing this to someone with tighter access than yours,
@@ -884,6 +890,9 @@ variable, permission, or mismatch rather than making you read a stack trace.
 | Symptom | Cause | Fix |
 |---|---|---|
 | App refuses to start, lists config problems | Startup validation caught a missing/blank value | Fill the named variables in `.env`; the report says which |
+| `env_check.py` shows a value as `MISSING`, and a `warn` line says Parameter Store is unreachable / access denied | The identity can't read SSM (missing `ssm:GetParametersByPath`, or `kms:Decrypt` for the client secret), so config can only come from `.env` | Grant those permissions ([§9b](#9b-iam-permissions-the-app-needs)), or set the value in `.env` as a fallback |
+| `env_check.py` shows a value `MISSING — not found in Parameter Store or .env` right after a rebuild | The setup script / `cdk deploy` that writes it hasn't been re-run (a teardown removed it) | Re-run the relevant step; it repopulates Parameter Store. `env_check.py` names which value |
+| Updated Parameter Store but the app still uses an old value | An env var (or a stale line in `.env`) is shadowing it — env always wins over Parameter Store | Clear the variable / delete the `.env` line; `env_check.py` shows `[source: env]` when this is happening |
 | `InvalidClientTokenId`, and refreshing credentials doesn't help | `AWS_REGION` is `us-gov-*` but the profile is commercial (or vice versa) | Partition mismatch — GovCloud needs GovCloud credentials. `env_check.py` says so explicitly |
 | A `.env` value seems ignored, code uses its default | You set the variable but left it blank — a blank line means "no value", so it isn't exported | Give it a real value, or delete the line |
 | `Starting knowledge base sync failed (ResourceNotFoundException)` | `KNOWLEDGE_BASE_ID`/`DATA_SOURCE_ID` are stale — they change on every teardown/rebuild | Re-paste from the latest `cdk deploy` outputs. The extracted text is already in S3; don't re-upload |

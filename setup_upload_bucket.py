@@ -46,7 +46,7 @@ import boto3
 from botocore.exceptions import ClientError
 
 sys.path.insert(0, "agents")
-from aws_config import REGION, UPLOAD_BUCKET  # noqa: E402
+from aws_config import REGION, UPLOAD_BUCKET, env_to_param_name  # noqa: E402
 
 LIFECYCLE_RULES = [
     {
@@ -144,6 +144,16 @@ def main() -> int:
         else:
             days = rule["AbortIncompleteMultipartUpload"]["DaysAfterInitiation"]
             print(f"  {prefix:<16} abort incomplete uploads after {days} days")
+
+    step("Recording the bucket name in Parameter Store")
+    # Written here, outside CDK, ON PURPOSE: this bucket survives teardown
+    # (its parameter must too), and you pick the name rather than CDK minting
+    # it. Overwrite=True keeps re-runs idempotent.
+    param_name = env_to_param_name("UPLOAD_BUCKET")
+    boto3.client("ssm", region_name=REGION).put_parameter(
+        Name=param_name, Value=UPLOAD_BUCKET, Type="String", Overwrite=True
+    )
+    print(f"  {param_name} = {UPLOAD_BUCKET}")
 
     print(f"\nUPLOAD_BUCKET={UPLOAD_BUCKET} is ready.")
     return 0

@@ -24,6 +24,7 @@ from aws_config import (
     REGION,
     IS_GOVCLOUD,
     PARTITION,
+    PARAM_STORE_PREFIX,
     KNOWLEDGE_BASE_ID,
     DATA_SOURCE_ID,
     DOCS_BUCKET,
@@ -32,6 +33,8 @@ from aws_config import (
     COGNITO_DOMAIN,
     COGNITO_CLIENT_ID,
     MEMORY_TABLE,
+    config_provenance,
+    param_store_status,
 )
 
 OK, WARN, FAIL = "ok", "warn", "fail"
@@ -43,6 +46,62 @@ class Result:
     check: str
     detail: str
     fix: str = ""
+
+
+def _param_store_check() -> Result | None:
+    """One line on whether Parameter Store was reachable — the difference
+    between "the value is genuinely missing" and "we couldn't even look".
+    Returns None when there's nothing to say (no region: already a FAIL)."""
+    status = param_store_status()
+    if status == "no-region":
+        return None  # the missing-region FAIL already covers this
+    if status == "disabled":
+        return Result(
+            OK, "Parameter Store", "disabled (USE_PARAM_STORE=off) — using env/.env only"
+        )
+    if status == "ok":
+        return Result(OK, "Parameter Store", f"reachable ({PARAM_STORE_PREFIX}*)")
+    if status == "access-denied":
+        return Result(
+            WARN,
+            "Parameter Store",
+            "access denied — config falls back to env/.env",
+            "Grant ssm:GetParametersByPath, and kms:Decrypt for the SecureString "
+            "Cognito client secret. Until then, values must come from .env.",
+        )
+    return Result(  # "unreachable"
+        WARN,
+        "Parameter Store",
+        "unreachable — config falls back to env/.env",
+        "Check credentials, region, and network. Until then, values must come from .env.",
+    )
+
+
+def _missing(name: str, is_secret: bool = False) -> tuple[str, str]:
+    """(detail, fix) for a required value that resolved from neither env nor
+    Parameter Store — worded by *why* Parameter Store didn't supply it, since
+    "can't read SSM" and "SSM read fine, value isn't there" need different
+    fixes."""
+    status = param_store_status()
+    if status in ("access-denied", "unreachable"):
+        perms = "ssm:GetParametersByPath" + (" and kms:Decrypt" if is_secret else "")
+        return (
+            f"MISSING — not in env/.env, and Parameter Store is {status.replace('-', ' ')}",
+            f"Can't read Parameter Store (grant {perms}, or fix credentials) — so this "
+            "can't be confirmed there. Set it in .env as a fallback, or fix access and re-run.",
+        )
+    # Parameter Store was readable (or off): the value simply isn't stored.
+    where = "Parameter Store or .env" if status == "ok" else ".env"
+    return (
+        f"MISSING — not found in {where}",
+        "Re-run the setup script / `cdk deploy` that creates it — it writes the value "
+        "to Parameter Store automatically. Or set it in .env as a fallback.",
+    )
+
+
+def _resolved(name: str, value: str) -> str:
+    """Detail string for a value that resolved, naming its source."""
+    return f"{value}  [source: {config_provenance(name)}]"
 
 
 def _env_checks() -> list[Result]:
@@ -61,6 +120,13 @@ def _env_checks() -> list[Result]:
     else:
         results.append(Result(OK, "AWS_REGION", f"{REGION} (partition: {PARTITION})"))
 
+    # Where the resource IDs below come from, and whether we could even read
+    # it — reported once, up front, so the per-value lines can say "MISSING"
+    # without ambiguity about the cause.
+    param_store = _param_store_check()
+    if param_store:
+        results.append(param_store)
+
     # Required to answer anything at all from the Knowledge Base.
     for name, value in (
         ("KNOWLEDGE_BASE_ID", KNOWLEDGE_BASE_ID),
@@ -68,27 +134,22 @@ def _env_checks() -> list[Result]:
         ("DOCS_BUCKET", DOCS_BUCKET),
     ):
         if value:
-            results.append(Result(OK, name, value))
+            results.append(Result(OK, name, _resolved(name, value)))
         else:
-            results.append(
-                Result(
-                    FAIL,
-                    name,
-                    "not set",
-                    "Copy it from the `cdk deploy` outputs into .env.",
-                )
-            )
+            detail, fix = _missing(name)
+            results.append(Result(FAIL, name, detail, fix))
 
     # Required only for the multimodal upload path.
     if UPLOAD_BUCKET:
-        results.append(Result(OK, "UPLOAD_BUCKET", UPLOAD_BUCKET))
+        results.append(Result(OK, "UPLOAD_BUCKET", _resolved("UPLOAD_BUCKET", UPLOAD_BUCKET)))
     else:
         results.append(
             Result(
                 WARN,
                 "UPLOAD_BUCKET",
                 "not set — file uploads will be rejected",
-                "Create a staging bucket and set UPLOAD_BUCKET in .env.",
+                "Run setup_upload_bucket.py (it writes UPLOAD_BUCKET to Parameter "
+                "Store), or set UPLOAD_BUCKET in .env.",
             )
         )
 
@@ -100,26 +161,25 @@ def _env_checks() -> list[Result]:
     results.append(_redaction_check())
 
     # Required only for the Gateway tools (SMAX / calendar / Jabber).
-    gateway_missing = [
-        name
-        for name, value in (
-            ("GATEWAY_URL", GATEWAY_URL),
-            ("COGNITO_DOMAIN", COGNITO_DOMAIN),
-            ("COGNITO_CLIENT_ID", COGNITO_CLIENT_ID),
-        )
-        if not value
-    ]
+    gateway_values = (
+        ("GATEWAY_URL", GATEWAY_URL),
+        ("COGNITO_DOMAIN", COGNITO_DOMAIN),
+        ("COGNITO_CLIENT_ID", COGNITO_CLIENT_ID),
+    )
+    gateway_missing = [name for name, value in gateway_values if not value]
     if gateway_missing:
         results.append(
             Result(
                 WARN,
                 "Gateway config",
                 f"missing {', '.join(gateway_missing)} — operations tools will fail",
-                "Re-run setup_gateway.py and paste its output into .env.",
+                "Re-run setup_gateway.py — it writes these to Parameter Store "
+                "automatically (or paste its printout into .env / gateway_secrets.py).",
             )
         )
     else:
-        results.append(Result(OK, "Gateway config", "set"))
+        sources = sorted({config_provenance(name) for name, _ in gateway_values})
+        results.append(Result(OK, "Gateway config", f"set [source: {', '.join(sources)}]"))
 
     return results
 

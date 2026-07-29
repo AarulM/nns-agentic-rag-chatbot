@@ -10,7 +10,7 @@ accidentally rack up Bedrock charges while testing.
 """
 import os
 
-from aws_config import REGION, IS_GOVCLOUD
+from aws_config import REGION, IS_GOVCLOUD, GUARDRAIL_ID, GUARDRAIL_VERSION
 
 # Exposed so other modules can gate Bedrock-only features (long-term memory
 # in supervisor.py, like the guardrail below) on the active provider.
@@ -87,14 +87,13 @@ def get_model(*, guardrail: bool = True):
             model_id=resolve_bedrock_model_id(),
             region_name=REGION,
         )
-        # Guardrail is optional — only applied if these env vars are set
-        # (values come from the GuardrailId/GuardrailVersion CDK outputs).
-        # Ollama never sees this; Guardrails are a Bedrock-only feature.
-        guardrail_id = os.environ.get("GUARDRAIL_ID")
-        guardrail_version = os.environ.get("GUARDRAIL_VERSION")
-        if guardrail and guardrail_id and guardrail_version:
-            kwargs["guardrail_id"] = guardrail_id
-            kwargs["guardrail_version"] = guardrail_version
+        # Guardrail is optional — only applied if these are set (values come
+        # from the GuardrailId/GuardrailVersion CDK outputs, resolved via
+        # aws_config so Parameter Store counts, not just env). Ollama never
+        # sees this; Guardrails are a Bedrock-only feature.
+        if guardrail and GUARDRAIL_ID and GUARDRAIL_VERSION:
+            kwargs["guardrail_id"] = GUARDRAIL_ID
+            kwargs["guardrail_version"] = GUARDRAIL_VERSION
             kwargs["guardrail_trace"] = "enabled"
         return BedrockModel(**kwargs)
 
