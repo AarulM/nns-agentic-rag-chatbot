@@ -32,7 +32,7 @@ import threading
 
 import streamlit as st
 
-from supervisor import handle_request, answer_about_documents
+from supervisor import handle_request, answer_about_documents, reset_conversation
 from trace_log import trace_queue, drain_queue
 from file_ingest import (
     ExtractionError,
@@ -57,6 +57,12 @@ if "history" not in st.session_state:
     # (role, markdown) pairs. File results are stored as rendered markdown
     # rather than re-derived, so scrolling back never re-runs an extraction.
     st.session_state.history = []
+    # The agents live in the server process, not in session_state, so they
+    # outlive this transcript. Clearing one without the other is what made a
+    # visibly-empty chat answer from a conversation that had scrolled out of
+    # existence — an unrelated "i am running late" got a welding-PPE answer
+    # left over from an earlier session. Reset both together, always.
+    reset_conversation()
 # --- Environment gate ----------------------------------------------------
 # Checked once per session rather than on every rerun: these are network
 # calls, and the answer does not change while the app is open.

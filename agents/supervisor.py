@@ -44,22 +44,41 @@ ACTOR_ID = "local_test_user"
 SESSION_ID = f"local_test_{uuid.uuid4().hex[:8]}"
 
 
+def _ask_specialist(agent: Agent, question: str) -> str:
+    """
+    Invoke a specialist on a self-contained question, with no history.
+
+    The specialists are module-level singletons, so without this their
+    `messages` list grew for the entire life of the process — every question
+    anyone had ever routed to Safety was still in Safety's context. That is
+    both unbounded (it eventually blows the context window) and actively
+    wrong: the supervisor already passes a fully self-contained question, so
+    prior turns can only contaminate the answer. Clearing first makes each
+    call independent, which is what the "agents as tools" pattern assumes.
+    """
+    # .clear() rather than `= []`: the hooks and the memory manager reach the
+    # transcript through the agent, but rebinding the attribute would strand
+    # anything still holding the old list.
+    agent.messages.clear()
+    return str(agent(question))
+
+
 @tool
 def ask_hr(question: str) -> str:
     """Route a question to the HR agent (onboarding, benefits, HR policy)."""
-    return str(hr_agent(question))
+    return _ask_specialist(hr_agent, question)
 
 
 @tool
 def ask_safety(question: str) -> str:
     """Route a question to the Safety agent (procedures, PPE, incident reporting)."""
-    return str(safety_agent(question))
+    return _ask_specialist(safety_agent, question)
 
 
 @tool
 def ask_operations(question: str) -> str:
     """Route a question to the Operations agent (SOPs, scheduling, tickets, Jabber)."""
-    return str(operations_agent(question))
+    return _ask_specialist(operations_agent, question)
 
 
 supervisor = Agent(
@@ -77,6 +96,17 @@ supervisor = Agent(
         "chatbot, used by employees, new hires, and interns. Respond warmly and "
         "briefly to greetings and small talk yourself — do not call a tool and "
         "do not refuse just because a message isn't a work question.\n\n"
+        "Not every message is a question. When the user simply STATES "
+        "something — \"I am running late\", \"my badge stopped working\", "
+        "\"that didn't help\" — reply briefly to what they actually said and "
+        "ask what they would like you to do about it. Do not call a "
+        "specialist, and do not turn it into a topic of your own.\n\n"
+        "Answer the message in front of you. If it is not a follow-up to the "
+        "previous exchange, the previous topic is finished — do not carry it "
+        "forward, do not reuse the last answer, and never re-explain an "
+        "earlier subject in response to an unrelated message. A short or "
+        "vague message means ask what they need, NOT repeat whatever was "
+        "discussed before.\n\n"
         "For actual work questions, decide which specialist to call:\n"
         "- ask_hr: onboarding, benefits, PTO, pay, HR policy.\n"
         "- ask_safety: PPE/protective equipment, safety procedures, hazards, "
@@ -169,6 +199,60 @@ _SPECIALISTS = {
     "ask_safety": safety_agent,
     "ask_operations": operations_agent,
 }
+
+
+# --- Internal reasoning that escaped into the reply ----------------------
+# Models sometimes narrate their reasoning in literal <thinking>...</thinking>
+# tags in the response text. Strands passes the text through verbatim and the
+# UI renders it, so the user reads the model deliberating about them ("the
+# user has stated they quit... I should respect the user's privacy") before
+# the actual answer. Strip the tags and their contents; if the model opened
+# a block and never closed it, drop the remainder rather than showing it.
+_THINKING_PATTERN = re.compile(
+    r"<\s*(thinking|thought|reasoning|scratchpad)\s*>.*?"
+    r"(?:<\s*/\s*\1\s*>|\Z)",
+    re.DOTALL | re.IGNORECASE,
+)
+# A stray closing tag with no opener, left behind by a truncated stream.
+_ORPHAN_CLOSE_PATTERN = re.compile(
+    r"<\s*/\s*(thinking|thought|reasoning|scratchpad)\s*>", re.IGNORECASE
+)
+
+
+def _strip_thinking(response: str) -> str:
+    cleaned = _ORPHAN_CLOSE_PATTERN.sub("", _THINKING_PATTERN.sub("", response))
+    # Collapse the blank lines the removal leaves behind.
+    cleaned = re.sub(r"\n{3,}", "\n\n", cleaned).strip()
+    # If the reply was ONLY reasoning, there is nothing left to show — say
+    # something rather than rendering an empty assistant bubble.
+    return cleaned or (
+        "Sorry — I didn't get that. Could you rephrase what you need?"
+    )
+
+
+def reset_conversation() -> None:
+    """
+    Start a brand-new conversation: forget every prior turn.
+
+    The agents are module-level singletons living in the Streamlit server
+    process, but the visible chat history is per-browser-session. Without
+    this the two silently diverged — a refresh cleared the transcript on
+    screen while the supervisor still held every earlier turn, so a new
+    "empty" chat would answer a vague message ("i am running late") by
+    continuing a topic from a conversation the user could no longer see.
+    Called by the UI whenever it starts a fresh session. Note that the agents
+    are process-wide, so this is per-process, not per-browser-tab — fine for
+    the single-user local test UI this is, and the alternative (an agent set
+    per session) would rebuild five Agents on every refresh.
+
+    A new session id goes with it, so the new conversation writes to its own
+    memory partition instead of appending to the one just abandoned.
+    """
+    global SESSION_ID
+    SESSION_ID = f"local_test_{uuid.uuid4().hex[:8]}"
+    supervisor.state.set("session_id", SESSION_ID)
+    for agent in (supervisor, *_SPECIALISTS.values(), _document_qa):
+        agent.messages.clear()
 
 
 def _recover_leaked_tool_call(response: str) -> str:
@@ -276,7 +360,11 @@ def answer_about_documents(
     context = "\n\n".join(sections)
 
     prompt = f"{context}\n\n--- Question ---\n{question}"
-    response = str(_document_qa(prompt))
+    # Stateless per call, for the same reason as the specialists: the full
+    # text of every attachment is already in this prompt, so keeping earlier
+    # documents in context only lets an older file answer for a newer one.
+    _document_qa.messages.clear()
+    response = _strip_thinking(str(_document_qa(prompt)))
 
     _, response = apply_guardrail(response, "OUTPUT")
     return response
@@ -299,6 +387,7 @@ def handle_request(user_message: str) -> str:
         return message
 
     response = _recover_leaked_tool_call(str(supervisor(user_message)))
+    response = _strip_thinking(response)
 
     # Guardrail on the way out: blocks disallowed responses and anonymizes
     # PII (names/emails/phones/SSNs become {NAME}, {EMAIL}, ...).

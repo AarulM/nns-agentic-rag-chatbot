@@ -19,6 +19,32 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "agents"))
 
+
+@pytest.fixture(scope="module")
+def monkeypatch_module():
+    """A module-scoped monkeypatch.
+
+    Importing supervisor.py constructs five real Agent objects and opens AWS
+    clients, so the tests that need it share one import — and the stubbing
+    that import depends on has to outlive a single test.
+    """
+    from _pytest.monkeypatch import MonkeyPatch
+
+    patcher = MonkeyPatch()
+    yield patcher
+    patcher.undo()
+
+
+@pytest.fixture(scope="session", autouse=True)
+def _load_dotenv():
+    """Tests read the same .env the app does, so a check that passes here
+    means the configuration the developer actually runs with is good."""
+    try:
+        from dotenv import load_dotenv
+    except ImportError:
+        return
+    load_dotenv(Path(__file__).resolve().parent.parent / ".env")
+
 # Phrases planted in each fixture so a test can prove the pipeline read the
 # real content rather than returning something plausible-looking.
 IMAGE_PHRASES = ["DRY DOCK 12", "NNS-2026-0847"]

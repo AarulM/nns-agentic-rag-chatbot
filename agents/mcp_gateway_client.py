@@ -45,6 +45,15 @@ _cached_token_expiry = 0.0
 # later calls skip the list_tools round trip.
 _cached_tool_names: dict = {}
 
+# The MCP client defaults to a 30s connect and a 300s SSE read timeout. Five
+# minutes is not a timeout in a chat UI, it's a hang: the user watches a
+# "Thinking..." spinner with no way to tell whether anything is happening,
+# and a turn that calls two tools can sit there for ten. These tools are a
+# Lambda behind a Gateway — they answer in seconds or they are not going to.
+# Failing at 20s produces a real error the agent can tell the user about.
+_CONNECT_TIMEOUT_SECONDS = 10
+_READ_TIMEOUT_SECONDS = 20
+
 
 def _get_access_token() -> str:
     """Gets a fresh Cognito access token, reusing the cached one until it's
@@ -79,7 +88,14 @@ def _call_tool(tool_name_suffix: str, arguments: dict) -> str:
     calls it, and returns any text result. The name lookup is cached after
     the first call, saving a list_tools round trip per action."""
     token = _get_access_token()
-    client = MCPClient(lambda: streamablehttp_client(GATEWAY_URL, headers={"Authorization": f"Bearer {token}"}))
+    client = MCPClient(
+        lambda: streamablehttp_client(
+            GATEWAY_URL,
+            headers={"Authorization": f"Bearer {token}"},
+            timeout=_CONNECT_TIMEOUT_SECONDS,
+            sse_read_timeout=_READ_TIMEOUT_SECONDS,
+        )
+    )
 
     with client:
         match = _cached_tool_names.get(tool_name_suffix)

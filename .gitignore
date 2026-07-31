@@ -19,6 +19,9 @@ agents/gateway_secrets.py
 *_credentials.csv
 .env
 
+# Memory dumps written by manage_memory.py — real conversation content
+memory_backup_*.json
+
 # Local tooling state
 .claude/settings.local.json
 .claude/skills/

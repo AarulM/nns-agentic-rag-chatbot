@@ -28,6 +28,8 @@ from aws_config import (
     KNOWLEDGE_BASE_ID,
     DATA_SOURCE_ID,
     DOCS_BUCKET,
+    GUARDRAIL_ID,
+    GUARDRAIL_VERSION,
     UPLOAD_BUCKET,
     GATEWAY_URL,
     COGNITO_DOMAIN,
@@ -345,11 +347,88 @@ def _model_checks() -> list[Result]:
     return [Result(FAIL, "Bedrock model access", f"{model_id} not available", fix)]
 
 
+def _guardrail_check() -> Result | None:
+    """
+    Confirm a configured Guardrail actually exists.
+
+    Worth a network call because the failure mode is the worst kind: the ID
+    is passed straight to BedrockModel, so a stale or deleted guardrail does
+    not degrade — every single question dies with a raw
+    "The guardrail identifier or version provided in the request does not
+    exist" ValidationException, which names neither the guardrail nor where
+    the value came from. Torn-down-but-still-in-.env is the common case.
+    """
+    if not (GUARDRAIL_ID and GUARDRAIL_VERSION):
+        return Result(OK, "Guardrail", "not configured (optional)")
+    try:
+        boto3.client("bedrock", region_name=REGION).get_guardrail(
+            guardrailIdentifier=GUARDRAIL_ID, guardrailVersion=GUARDRAIL_VERSION
+        )
+    except (ClientError, BotoCoreError) as error:
+        code = getattr(error, "response", {}).get("Error", {}).get("Code", "")
+        if code == "ResourceNotFoundException":
+            return Result(
+                FAIL,
+                "Guardrail",
+                f"{GUARDRAIL_ID} (version {GUARDRAIL_VERSION}) does not exist "
+                f"in {REGION}",
+                "Every question will fail until this is fixed. Either deploy "
+                "the guardrail (cdk deploy) or clear GUARDRAIL_ID / "
+                "GUARDRAIL_VERSION to run without one.",
+            )
+        return Result(
+            WARN,
+            "Guardrail",
+            f"could not verify: {str(error).split(chr(10))[0]}",
+            "Add bedrock:GetGuardrail so a stale guardrail ID is caught here "
+            "instead of mid-conversation.",
+        )
+    return Result(OK, "Guardrail", f"{GUARDRAIL_ID} v{GUARDRAIL_VERSION} exists")
+
+
+def _knowledge_base_check() -> Result | None:
+    """
+    Confirm the Knowledge Base exists.
+
+    Retrieval fails soft (search_docs swallows the error and tells the agent
+    the library is unavailable), so a deleted KB looks like a chatbot that
+    has simply forgotten every company document — answers keep coming, they
+    are just no longer grounded in anything. That is far more misleading
+    than a startup failure, hence a check rather than a runtime surprise.
+    """
+    if not KNOWLEDGE_BASE_ID:
+        return None  # already a FAIL in _env_checks
+    try:
+        boto3.client("bedrock-agent", region_name=REGION).get_knowledge_base(
+            knowledgeBaseId=KNOWLEDGE_BASE_ID
+        )
+    except (ClientError, BotoCoreError) as error:
+        code = getattr(error, "response", {}).get("Error", {}).get("Code", "")
+        if code == "ResourceNotFoundException":
+            return Result(
+                FAIL,
+                "Knowledge Base",
+                f"{KNOWLEDGE_BASE_ID} does not exist in {REGION}",
+                "Document search will return nothing and answers will be "
+                "ungrounded. Redeploy the KB (cdk deploy) and update "
+                "KNOWLEDGE_BASE_ID.",
+            )
+        return Result(
+            WARN,
+            "Knowledge Base",
+            f"could not verify: {str(error).split(chr(10))[0]}",
+            "Add bedrock:GetKnowledgeBase to verify retrieval at startup.",
+        )
+    return Result(OK, "Knowledge Base", f"{KNOWLEDGE_BASE_ID} exists")
+
+
 def _service_checks() -> list[Result]:
     """Confirm the multimodal services are reachable and permitted."""
     results: list[Result] = []
     if not REGION:
         return results
+
+    results += [r for r in (_guardrail_check(), _knowledge_base_check()) if r]
 
     try:
         boto3.client("bedrock-data-automation", region_name=REGION).list_data_automation_projects()

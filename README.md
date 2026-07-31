@@ -186,6 +186,7 @@ indistinguishable from a document that was there at deploy time.
 | `sample_docs/*.txt` | 1 | The only knowledge the RAG system can draw on |
 | `setup_gateway.py` | 1 | Cognito auth + Gateway + Lambda MCP target. **Idempotent** — re-run it after any crash or redeploy and it repairs itself |
 | `create_memory.py` | 1 | DynamoDB memory table (get-or-create, safe to re-run) |
+| `manage_memory.py` | 1 | Inspect and repair long-term memory: `list`, `forget "text"`, `forget-all`. Deletes are backed up to JSON first. Use it when the assistant "knows" something wrong about you |
 | `setup_upload_bucket.py` | 1 | Creates the upload/staging bucket with lifecycle rules. Outside CDK on purpose, so it survives teardown |
 | `setup_waf.py` | 1 | Optional firewall in front of the Gateway |
 | `teardown_everything.py` | 1 | Deletes all AWS resources to stop costs — finds everything by name, nothing to edit |
@@ -557,6 +558,61 @@ printout: `KNOWLEDGE_BASE_ID`/`DATA_SOURCE_ID`/`DOCS_BUCKET`/`GUARDRAIL_ID` (Ste
 create **`agents/gateway_secrets.py`** with `COGNITO_CLIENT_SECRET = "<secret>"` (Step 3).
 </details>
 
+<details>
+<summary><strong>Parameter Store reference</strong> — precedence, the knobs, and reading/writing values by hand</summary>
+
+There is **no separate Parameter Store setup step**. `cdk deploy` and the `setup_*.py`
+scripts write every value as they create the resource; the app reads them on import via
+`agents/aws_config.py`. This section is for when you need to look under the hood.
+
+**Precedence — first hit wins:**
+
+```
+environment variable  (incl. .env)   >   Parameter Store /nns-chatbot/*   >   built-in default
+```
+
+Env wins on purpose, so you can override one value for a single run without touching
+shared config. It is also the usual cause of "I updated Parameter Store and nothing
+changed" — `env_check.py` prints `[source: env]` when a variable is shadowing SSM.
+
+**Naming:** a parameter maps to an env var by uppercasing and swapping `-` for `_`.
+`/nns-chatbot/knowledge-base-id` → `KNOWLEDGE_BASE_ID`.
+
+**Knobs:**
+
+| Variable | Default | What it does |
+|---|---|---|
+| `USE_PARAM_STORE` | `on` | Set to `off` to skip SSM entirely and use only env/`.env` |
+| `PARAM_STORE_PREFIX` | `/nns-chatbot/` | Change to run two deployments from one account |
+
+`AWS_REGION` and `AWS_PROFILE` can never come from Parameter Store — they are what lets
+the app reach it. Set them in your shell or `.env`.
+
+**Inspect and edit by hand:**
+
+```bash
+# What is actually stored (SecureStrings decrypted)
+aws ssm get-parameters-by-path --path /nns-chatbot --recursive --with-decryption \
+  --query 'Parameters[].{Name:Name,Value:Value}' --output table
+
+# Set or correct one value
+aws ssm put-parameter --name /nns-chatbot/knowledge-base-id --value KB123456 \
+  --type String --overwrite
+
+# The Cognito client secret is the one SecureString
+aws ssm put-parameter --name /nns-chatbot/cognito-client-secret --value '<secret>' \
+  --type SecureString --overwrite
+```
+
+Fetching is **fail-soft**: if SSM is unreachable or access is denied, the app logs one
+warning and falls back to env/`.env` rather than refusing to start. `env_check.py` reports
+which happened (`reachable`, `access denied`, `unreachable`, `disabled`), so a missing
+value is never ambiguous between "not set" and "couldn't look".
+
+Needs `ssm:GetParametersByPath` + `ssm:GetParameter` on `/nns-chatbot/*`, plus
+`kms:Decrypt` on `alias/aws/ssm` for the client secret ([§9b](#9b-iam-permissions-the-app-needs)).
+</details>
+
 You are now fully deployed.
 
 ### Running in AWS GovCloud
@@ -821,14 +877,22 @@ trace in the Streamlit status box):
 ### Automated tests
 
 ```bash
-# Offline: routing, validation, BDA output parsing, partition/ARN handling.
+# Offline: routing, validation, BDA output parsing, partition/ARN handling,
+# conversation state, and what may become a long-term memory.
 # No credentials, no cost.
-pytest tests/
+pytest
 
 # Adds real Textract and Bedrock Data Automation calls, one per modality.
 # Costs a few cents and takes ~1 minute.
-RUN_LIVE_AWS_TESTS=1 pytest tests/
+RUN_LIVE_AWS_TESTS=1 pytest
+
+# Conversation tests against the real model: routing, multi-turn context,
+# and that a vague message isn't answered from an unrelated earlier topic.
+# ~50 Bedrock calls, well under a cent on Haiku.
+pytest -m live
 ```
+
+`pytest.ini` deselects `-m live` by default, so a plain `pytest` never spends money.
 
 The live tests generate their own fixtures (a rendered notice image, synthesized speech via
 macOS `say`, a PDF, a short video) and assert on phrases planted in them — so a pass means
@@ -909,6 +973,12 @@ variable, permission, or mismatch rather than making you read a stack trace.
 | Empty answers / "couldn't find documentation" for everything | Ingestion not COMPLETE, or stale `KNOWLEDGE_BASE_ID` | Re-check Step 2; compare `.env` against the CDK outputs |
 | Gateway tool calls fail (401/auth) | Stale Gateway/Cognito values or secret after a rebuild | Re-run `setup_gateway.py`, re-paste Step 6 values |
 | Answers derail onto random topics mid-chat (Ollama) | Small-model drift; long chats | Restart the app (each run starts a clean memory session); keep `temperature=0`; or switch to Bedrock |
+| A vague message ("i am running late") gets answered with an unrelated earlier topic | The agents live in the Streamlit **server process**, the transcript in **session_state** — a refresh cleared one and not the other | Fixed: the UI calls `reset_conversation()` whenever it starts a session. If you see it again, check that call survived your edits |
+| The assistant "knows" something wrong about you and acts on it (e.g. refuses because you "quit") | A one-off remark was extracted into long-term memory, which has **no expiry** and is injected into every later session | `python manage_memory.py list` to see it, `forget "text"` to delete it (backed up to JSON first). Extraction now rejects transient claims — see `_TRANSIENT_FACT_PATTERN` in `agents/memory_store.py` |
+| The model's `<thinking>` monologue appears in the chat | Some models narrate reasoning in literal tags in the response text | Stripped by `_strip_thinking()` in `supervisor.py` before render |
+| Every question dies with `ValidationException: The guardrail identifier or version ... does not exist` | `GUARDRAIL_ID` points at a torn-down guardrail; the ID goes straight to `BedrockModel`, so it hard-fails rather than degrading | `python agents/env_check.py` now catches this at startup — redeploy the guardrail, or clear `GUARDRAIL_ID`/`GUARDRAIL_VERSION` to run without one |
+| Answers are fluent but no longer cite company docs | The Knowledge Base was deleted; retrieval fails **soft**, so answers keep coming, just ungrounded | `env_check.py` now FAILs on a missing KB — redeploy and update `KNOWLEDGE_BASE_ID` |
+| A chat turn hangs on "Thinking..." for minutes | An unreachable MCP Gateway — the client's SSE read timeout defaulted to 300s | Bounded to 10s connect / 20s read in `mcp_gateway_client.py`; re-run `setup_gateway.py` if the Gateway is genuinely down |
 | Assistant forgets your name after many turns | Memory replays only the last 5 turns | Raise `k=5` in `agents/memory_hook.py` |
 | Doesn't remember you across app restarts (Ollama) | Long-term memory is Bedrock-only — llama3.1:8b derails on injected memory and invents facts during extraction | `export MODEL_PROVIDER=bedrock`; see the `memory_manager` comment in `agents/supervisor.py` |
 | Raw JSON like `{"name": "ask_operations"...}` as the answer | Small model emits the tool call as text | Already auto-recovered in `supervisor.py`; if you see it, check that code path survived your edits |

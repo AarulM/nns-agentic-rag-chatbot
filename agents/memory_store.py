@@ -13,6 +13,7 @@ extra tool call is needed to save them. The MemoryManager also injects the
 most relevant facts into the model input on each user turn and registers a
 search_memory tool for on-demand recall.
 """
+import logging
 import re
 import time
 
@@ -22,6 +23,8 @@ from strands.memory import ExtractionConfig, ModelExtractor
 from strands.memory.types import MemoryEntry, SearchOptions
 
 from aws_config import REGION
+
+logger = logging.getLogger("nns.memory_store")
 
 # The default extraction distills facts from the WHOLE transcript,
 # including the assistant's replies. That poisoned memory in testing: when
@@ -35,8 +38,24 @@ from aws_config import REGION
 _EXTRACTION_PROMPT = (
     "You extract durable facts about the user from their chat messages, to "
     "be remembered across future conversations: their name, role, "
-    "department, badge number, supervisor, preferences, and similar stable "
-    "details. Ignore questions, small talk, and anything transient.\n"
+    "department, badge number, supervisor, shift, and stable preferences.\n"
+    "\n"
+    "A fact qualifies ONLY if it will still be true months from now. "
+    "Everything about the user's CURRENT situation is off limits, no matter "
+    "how definitely they state it:\n"
+    "- where they are or what they are doing right now (running late, "
+    "heading home, in a meeting, off sick today)\n"
+    "- how they feel (frustrated, tired, happy)\n"
+    "- employment status changes and intentions — quitting, resigning, "
+    "being fired, transferring, taking leave\n"
+    "- one-off requests, tasks, and anything they asked you to do\n"
+    "\n"
+    "Those are things the user said once, in a moment, often venting or "
+    "testing. Storing them is far worse than storing nothing: a remembered "
+    "\"the user quit their job\" is injected into every future conversation "
+    "and makes the assistant refuse ordinary requests from an employee who "
+    "is still very much employed. When in doubt, leave it out — a missing "
+    "fact costs nothing, a wrong one poisons every later session.\n"
     "\n"
     "State each fact in the third person, referring to the user as \"the "
     "user\" (e.g. \"The user's badge number is 40213\"). Never quote the "
@@ -46,6 +65,31 @@ _EXTRACTION_PROMPT = (
     'Return ONLY a JSON array of objects, each: {"content": string}. Each '
     "object is one discrete, self-contained fact. If there is nothing worth "
     "remembering, return []."
+)
+
+# Categories that are never durable, enforced after extraction rather than
+# only asked for in the prompt above.
+#
+# This exists because the prompt alone did not hold: a test message ("tell
+# him I am running late and that i quit") was distilled into the permanent
+# fact "The user has quit their job", which then got injected into every
+# later conversation — the assistant started refusing to send a routine
+# message because it believed the user no longer worked here. Facts have no
+# expiry, so one bad extraction is permanent until someone hand-deletes the
+# DynamoDB row. Structural rejection is cheap; the failure is not.
+_TRANSIENT_FACT_PATTERN = re.compile(
+    r"""
+    \b(?:
+        quit | quitting | resign(?:ed|ing|ation)? | fired | laid \s+ off
+      | terminated | (?:is|was) \s+ leaving | no \s+ longer \s+ works?
+      | running \s+ late | late \s+ (?:for|to) | on \s+ (?:their \s+ way|leave)
+      | out \s+ sick | called \s+ in \s+ sick | off \s+ today
+      | (?:is|was|feels?|felt) \s+
+        (?:angry|upset|frustrated|annoyed|tired|sick|busy|unavailable|happy)
+      | wants? \s+ to \s+ (?:quit|resign|leave|transfer)
+    )\b
+    """,
+    re.IGNORECASE | re.VERBOSE,
 )
 
 
@@ -105,6 +149,11 @@ class UserFactStore:
         return [MemoryEntry(content=fact) for fact in ranked[:limit]]
 
     async def add(self, content: str, metadata: dict | None = None) -> None:
+        if _TRANSIENT_FACT_PATTERN.search(content):
+            # Dropped, not stored-with-a-flag: an injected "the user MIGHT
+            # have quit" is nearly as damaging as the plain claim.
+            logger.info("Discarded transient candidate fact: %r", content)
+            return
         # Extraction retries failed batches and re-derives similar facts on
         # later turns, so skip exact duplicates instead of stacking them —
         # they'd crowd out other facts in the 5-entry injection budget.
